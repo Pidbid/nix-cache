@@ -1,0 +1,22 @@
+# Glossary
+
+**Cache**: the bucket, laid out as a Nix binary cache.
+
+**Push**: one CI job copying the closures it built into the cache.
+_Avoid_: upload, publish.
+
+**Root**: a store path a push declares live.
+
+**Roots file**: the list of roots of one push, kept in the cache.
+
+**Sweep**: one run of the garbage collection: it deletes what no kept root reaches.
+_Avoid_: GC run, cleanup.
+
+**Kept root**: a root a sweep starts from: one of the newest roots file of its ref, or of a roots
+file younger than the retention.
+
+**Retention**: how long a roots file keeps its roots when a newer one exists for its ref.
+
+**Grace period**: the age under which a sweep deletes no object, whatever reaches it.
+
+**Lock**: an object in the cache that makes pushes and a sweep exclude each other.

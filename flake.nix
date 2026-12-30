@@ -1,0 +1,84 @@
+{
+  description = "nix-cache: a Nix binary cache on a plain bucket, with a stateless garbage collection";
+
+  nixConfig = {
+    extra-substituters = [ "https://firefly-toolbox.cachix.org" ];
+    extra-trusted-public-keys = [
+      "firefly-toolbox.cachix.org-1:4RgCoc0+CS7QhRarG109VmWlnlYi+rQ5JYrCsRP5aK8="
+    ];
+  };
+
+  inputs = {
+    nix-pins.url = "github:firefly-engineering/nix-pins";
+    nixpkgs.follows = "nix-pins/nixpkgs";
+    toolbox.url = "github:firefly-engineering/toolbox";
+    toolbox.inputs.nix-pins.follows = "nix-pins";
+    toolbox.inputs.devenv.follows = "";
+  };
+
+  outputs =
+    {
+      self,
+      nixpkgs,
+      toolbox,
+      ...
+    }:
+    let
+      # The systems toolbox builds for; it does not ship x86_64-darwin.
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems f;
+
+      # One go-toolchain version for the shell and the package: the package's Go is read from
+      # that version's pin map, so the two cannot disagree.
+      goToolchainVersion = "7";
+      goToolchainFor = system: toolbox.registry.${system}.go-toolchain.versions.${goToolchainVersion};
+      goFor =
+        system:
+        let
+          reg = toolbox.registry.${system};
+        in
+        reg.go.versions.${reg.go-toolchain.toolbox.components.${goToolchainVersion}.go};
+    in
+    {
+      packages = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        rec {
+          nix-cache = pkgs.callPackage ./nix/package.nix { go = goFor system; };
+          default = nix-cache;
+        }
+      );
+
+      # `nix flake check` evaluates a package without building it: this builds it.
+      checks = forAllSystems (system: {
+        inherit (self.packages.${system}) nix-cache;
+      });
+
+      formatter = forAllSystems (system: toolbox.packages.${system}.nixfmt-tree);
+
+      devShells = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          tb = toolbox.packages.${system};
+        in
+        {
+          default = pkgs.mkShellNoCC {
+            packages = [
+              (goToolchainFor system)
+              tb.just
+              # Its treefmt is the flake's formatter (toolbox's nixfmt-tree): `just fmt` calls it.
+              tb.nix-toolchain
+              tb.vcs-toolchain
+            ];
+          };
+        }
+      );
+    };
+}

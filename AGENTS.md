@@ -1,0 +1,52 @@
+# AGENTS.md
+
+nix-cache is firefly-engineering's Nix binary cache on a plain bucket: CI pushes closures to it,
+anyone reads it over HTTPS, and a stateless sweep deletes what no kept root reaches. There is no
+server and no database. Read [`docs/spec.md`](docs/spec.md) first; terms are in
+[`GLOSSARY.md`](GLOSSARY.md).
+
+## Layout
+
+| Path | Holds |
+|---|---|
+| `cmd/nix-cache/` | the binary's entry point |
+| `nix/package.nix` | the package |
+| `docs/spec.md` | the specification |
+| `docs/agents/` | how agents use the issue tracker, the triage labels and the domain docs |
+
+## Development
+
+- `direnv allow` or `nix develop`: the toolchain comes from toolbox (`go-toolchain`, `just`,
+  `nix-toolchain`, `vcs-toolchain`). Add tools there, not ad hoc.
+- `just check` runs fmt-check, lint and tests; `just flake-check` runs `nix flake check`.
+  CI runs both.
+- Every x86_64 Linux CI job uses `runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}`, never a
+  hardcoded label; `just check` enforces it. `CI_RUNNER` is a repo variable, flipped org-wide by
+  `just ci-runner` in firefly-engineering/.org.
+- `goToolchainVersion` in `flake.nix` picks one toolbox `go-toolchain` version for both the
+  shell and the package.
+- The module has no dependency yet, so `nix/package.nix` has `vendorHash = null`. With the first
+  one, follow the comment there, and update the hash when `go.mod` or `go.sum` change.
+
+## Conventions
+
+- No package reads the environment or the working directory. `main` resolves them and passes
+  them down, so tests stay parallel.
+- No regex parsers: a narinfo is read by a parser of its format.
+- A test builds its cache with the real `nix copy --to file://…`, in a temporary directory, and
+  reaches no network.
+- Nothing here deletes from a real bucket outside the sweep, and the sweep is dry unless asked.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues for firefly-engineering/nix-cache, via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` at the repo root. See `docs/agents/domain.md`.
