@@ -74,6 +74,9 @@ func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts
 		return Report{}, fmt.Errorf("list the cache: %w", err)
 	}
 	c := classify(objects)
+	if len(c.roots) == 0 {
+		return Report{}, fmt.Errorf("sweep found no roots files; refusing to delete")
+	}
 
 	kept := keptRootsFiles(c.roots, now, opts.Retention)
 	infos, err := readNarinfos(ctx, st, c.narinfos)
@@ -147,24 +150,34 @@ func classify(objects []storage.Object) contents {
 	return c
 }
 
-// keptRootsFiles returns the keys of the newest roots file of each ref and of every one younger
-// than the retention. Files created at the same time are all the newest: a bucket's times are only
-// so precise.
+// keptRootsFiles returns the keys of the newest roots file of each ref and job, plus every one
+// younger than the retention. Files created at the same time are all the newest: a bucket's times
+// are only so precise.
 func keptRootsFiles(files []storage.Object, now time.Time, retention time.Duration) map[string]bool {
 	newest := map[string]time.Time{}
 	for _, f := range files {
-		// A ref may hold slashes; only the last part of the key is not of the ref.
-		if ref := path.Dir(f.Key); f.Created.After(newest[ref]) {
-			newest[ref] = f.Created
+		if group := rootsGroup(f.Key); f.Created.After(newest[group]) {
+			newest[group] = f.Created
 		}
 	}
 	kept := map[string]bool{}
 	for _, f := range files {
-		if now.Sub(f.Created) < retention || f.Created.Equal(newest[path.Dir(f.Key)]) {
+		if now.Sub(f.Created) < retention || f.Created.Equal(newest[rootsGroup(f.Key)]) {
 			kept[f.Key] = true
 		}
 	}
 	return kept
+}
+
+// rootsGroup identifies the ref and CI job represented by a roots file. The filename is
+// <commit>-<job>; keeping one current file per job prevents an idle multi-platform ref from
+// losing the closure of every platform except whichever job wrote last.
+func rootsGroup(key string) string {
+	base := path.Base(key)
+	if dash := strings.IndexByte(base, '-'); dash > 0 && dash+1 < len(base) {
+		return path.Join(path.Dir(key), base[dash+1:])
+	}
+	return path.Dir(key)
 }
 
 func readNarinfos(ctx context.Context, st storage.Storage, objects []storage.Object) (map[string]narinfo.Info, error) {

@@ -4,6 +4,7 @@
 package cachetest
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -178,11 +179,20 @@ func (c *Cache) objects() map[string]time.Time {
 	c.t.Helper()
 	objects := map[string]time.Time{}
 	err := fs.WalkDir(os.DirFS(c.Dir), ".", func(key string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
 			return err
+		}
+		if entry.IsDir() {
+			return nil
 		}
 		info, err := entry.Info()
 		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		objects[key] = info.ModTime()

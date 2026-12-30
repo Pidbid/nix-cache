@@ -223,6 +223,15 @@ func TestKeptRootsFiles(t *testing.T) {
 	}
 }
 
+func TestSweepRefusesCacheWithoutRootsFiles(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	_, err := sweep.Sweep(t.Context(), open(t, c), clock, sweep.Options{Retention: retention, Grace: grace})
+	if err == nil || !strings.Contains(err.Error(), "no roots files") {
+		t.Fatalf("Sweep() error = %v, want a no-roots safety error", err)
+	}
+}
+
 func TestRootsFileYoungerThanTheGraceStays(t *testing.T) {
 	t.Parallel()
 	c := cachetest.New(t)

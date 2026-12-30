@@ -72,6 +72,7 @@
           default = pkgs.mkShellNoCC {
             packages = [
               (goToolchainFor system)
+              pkgs.nix
               tb.just
               # Its treefmt is the flake's formatter (toolbox's nixfmt-tree): `just fmt` calls it.
               tb.nix-toolchain
