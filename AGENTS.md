@@ -9,7 +9,11 @@ server and no database. Read [`docs/spec.md`](docs/spec.md) first; terms are in
 
 | Path | Holds |
 |---|---|
-| `cmd/nix-cache/` | the binary's entry point |
+| `cmd/nix-cache/` | the binary's entry point: arguments in, report out |
+| `internal/storage/` | what a cache is stored in: the interface, and a directory |
+| `internal/narinfo/` | the narinfo parser |
+| `internal/sweep/` | the sweep |
+| `internal/cachetest/` | caches for tests, built by the real `nix` on `PATH` |
 | `nix/package.nix` | the package |
 | `docs/spec.md` | the specification |
 | `docs/agents/` | how agents use the issue tracker, the triage labels and the domain docs |
@@ -35,7 +39,8 @@ server and no database. Read [`docs/spec.md`](docs/spec.md) first; terms are in
 - No regex parsers: a narinfo is read by a parser of its format.
 - A test builds its cache with the real `nix copy --to file://…`, in a temporary directory, and
   reaches no network.
-- Nothing here deletes from a real bucket outside the sweep, and the sweep is dry unless asked.
+- Nothing here deletes from a real bucket outside the sweep. `nix-cache sweep` deletes unless given
+  `--dry-run`, so whatever runs it on a real bucket passes that unless asked to delete.
 
 ## Agent skills
 

@@ -2,8 +2,16 @@ package main
 
 import (
 	"bytes"
+	"maps"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/firefly-engineering/nix-cache/internal/cachetest"
 )
+
+func clock() time.Time { return cachetest.Now }
 
 func TestRun(t *testing.T) {
 	t.Parallel()
@@ -14,14 +22,14 @@ func TestRun(t *testing.T) {
 		out, err string
 	}{
 		{"no argument is a usage error", nil, 2, "", usage},
-		{"an unknown command is a usage error", []string{"sweep"}, 2, "", usage},
+		{"an unknown command is a usage error", []string{"scrub"}, 2, "", usage},
 		{"help prints the usage", []string{"help"}, 0, usage, ""},
 		{"version prints the version", []string{"version"}, 0, version + "\n", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var out, errw bytes.Buffer
-			if got := run(tc.args, &out, &errw); got != tc.status {
+			if got := run(t.Context(), tc.args, t.TempDir(), clock, &out, &errw); got != tc.status {
 				t.Errorf("status = %d, want %d", got, tc.status)
 			}
 			if out.String() != tc.out {
@@ -29,6 +37,120 @@ func TestRun(t *testing.T) {
 			}
 			if errw.String() != tc.err {
 				t.Errorf("stderr = %q, want %q", errw.String(), tc.err)
+			}
+		})
+	}
+}
+
+// sweepCache runs `nix-cache sweep` from the directory that holds the cache.
+func sweepCache(t *testing.T, c *cachetest.Cache, args ...string) (status int, out, errw string) {
+	t.Helper()
+	var o, e bytes.Buffer
+	status = run(t.Context(), append([]string{"sweep"}, args...), filepath.Dir(c.Dir), clock, &o, &e)
+	return status, o.String(), e.String()
+}
+
+func TestSweep(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	live, dead := c.Add("live", "live"), c.Add("dead", "dead")
+	lost := c.Add("lost", "lost")
+	c.Age(10*day, live, dead, lost)
+	c.Roots("o/r/main/1-job", day, live, lost)
+	info, nar := c.Narinfo(dead), c.NAR(dead)
+	c.Remove(c.NAR(lost))
+	c.Remove(c.Narinfo(lost))
+	before := c.Snapshot()
+
+	status, dry, note := sweepCache(t, c, "--dry-run", "file://"+c.Dir)
+	if status != 0 || !strings.Contains(note, "dry run") {
+		t.Errorf("dry run: status %d, stderr %q", status, note)
+	}
+	if !maps.Equal(before, c.Snapshot()) {
+		t.Error("the dry run changed the cache")
+	}
+	for _, want := range []string{
+		dead, info, nar,
+		"missing\t" + lost + "\tnamed by roots/o/r/main/1-job\n",
+		"roots kept: 2, in 1 roots files\n",
+		"paths marked: 1\n",
+		"objects deleted: 2, ",
+		"missing references: 1\n",
+	} {
+		if !strings.Contains(dry, want) {
+			t.Errorf("the report lacks %q:\n%s", want, dry)
+		}
+	}
+
+	// The cache may be named relative to the working directory.
+	status, out, note := sweepCache(t, c, filepath.Base(c.Dir))
+	if status != 0 || note != "" {
+		t.Errorf("sweep: status %d, stderr %q", status, note)
+	}
+	if out != dry {
+		t.Errorf("the sweep reports\n%s\nand the dry run\n%s", out, dry)
+	}
+	if c.Has(info) || c.Has(nar) || !c.Has(c.Narinfo(live)) {
+		t.Error("the sweep did not delete the dead path alone")
+	}
+}
+
+func TestSweepAges(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		args []string
+		gone bool
+	}{
+		{"by default 20 days are within the retention", nil, false},
+		{"a retention in days", []string{"--retention", "19d"}, true},
+		{"a retention in hours", []string{"--retention=479h"}, true},
+		{"a grace longer than the age", []string{"--retention=19d", "--grace=21d"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := cachetest.New(t)
+			c.Roots("o/r/main/1-job", 20*day)
+			c.Roots("o/r/main/2-job", day)
+			if status, _, errw := sweepCache(t, c, append(tc.args, c.Dir)...); status != 0 {
+				t.Fatalf("status %d: %s", status, errw)
+			}
+			if gone := !c.Has("roots/o/r/main/1-job"); gone != tc.gone {
+				t.Errorf("gone = %v, want %v", gone, tc.gone)
+			}
+		})
+	}
+}
+
+func TestSweepRefuses(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		status int
+		err    string
+	}{
+		{"no cache", nil, 2, "one cache"},
+		{"two caches", []string{"a", "b"}, 2, "one cache"},
+		{"a flag after the cache", []string{"a", "--dry-run"}, 2, "one cache"},
+		{"an unknown flag", []string{"--force", "a"}, 2, "force"},
+		{"a storage it has no adapter for", []string{"s3://bucket"}, 2, "s3://bucket"},
+		{"a file URL with a host", []string{"file://host/cache"}, 2, "file://host/cache"},
+		{"a file URL with parameters", []string{"file:///cache?compression=none"}, 2, "compression"},
+		{"a negative age", []string{"--grace=-1d", "a"}, 2, "grace"},
+		{"an age that overflows", []string{"--retention=999999d", "a"}, 2, "retention"},
+		{"an age with no unit", []string{"--retention=30", "a"}, 2, "retention"},
+		{"an absent directory", []string{"absent"}, 1, "absent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var out, errw bytes.Buffer
+			args := append([]string{"sweep"}, tc.args...)
+			if got := run(t.Context(), args, t.TempDir(), clock, &out, &errw); got != tc.status {
+				t.Errorf("status = %d, want %d", got, tc.status)
+			}
+			if out.Len() != 0 || !strings.Contains(errw.String(), tc.err) {
+				t.Errorf("stdout %q, stderr %q, want %q in stderr alone", out.String(), errw.String(), tc.err)
 			}
 		})
 	}
