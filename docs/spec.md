@@ -1,0 +1,138 @@
+# nix-cache: specification of the initial scope
+
+A Nix binary cache for firefly-engineering on a plain object-storage bucket, with no server and
+no database. It replaces the `firefly-toolbox` cache on Cachix.
+
+Status: proposal. Section 9 lists what is still to decide; nothing is provisioned.
+
+## 1. Why
+
+- One generation of `toolbox` packages is about 18 GB compressed: 9.5 GB for `x86_64-linux` and
+  8.4 GB for `aarch64-linux`, measured on 2026-12-29 by walking every package's closure through
+  the narinfos of the Cachix cache and of `cache.nixos.org`. The Cachix free tier holds less and
+  evicts least-recently-used paths at its limit.
+- A cache server with a database (niks3, attic) buys garbage collection and concurrent uploads.
+  At this size the storage that collection saves costs less than running the server: see
+  section 8.
+- Reads need nothing but HTTPS on a bucket, so the read path has no part of ours that can be down.
+
+## 2. Terms
+
+- **Cache**: the bucket, laid out as a Nix binary cache (`nix-cache-info`, `<hash>.narinfo`,
+  `nar/<file hash>.nar.<ext>`).
+- **Push**: one CI job copying the closures it built into the cache.
+- **Root**: a store path a push declares live. A **roots file** is the list of roots of one push.
+- **Sweep**: one run of the garbage collection.
+- **Lock**: an object in the bucket that makes pushes and a sweep exclude each other.
+
+## 3. Scope
+
+In:
+
+1. The bucket's layout and settings (public reads, soft delete).
+2. A signing key, and the `substituters` and `trusted-public-keys` lines consumers add.
+3. `push`: a composite GitHub action that copies closures, writes a roots file and respects the lock.
+4. `sweep`: a command and a scheduled workflow that delete what no kept root reaches.
+5. `toolbox` pushing to it, alongside Cachix until the new cache is proven.
+
+Out, for now:
+
+- Private caches and per-user access. Everything in the cache is public.
+- `aarch64-darwin` outputs. They are in no cache today (499 of 509 package outputs are missing
+  from both); adding them is a change to `toolbox`'s CI, not to this design.
+- Deduplication, a dashboard, pull-through of other caches.
+- Leaving out paths `cache.nixos.org` already has. Nix refuses to add a path whose references are
+  missing from the destination, so a push copies whole closures. Measured cost: 1.05 GB per
+  system, 11% on top.
+
+## 4. Layout of the bucket
+
+| Key | Written by | Holds |
+|---|---|---|
+| `nix-cache-info` | once, by hand | `StoreDir`, `WantMassQuery: 1`, `Priority` |
+| `<hash>.narinfo`, `nar/…` | `nix copy` | the cache |
+| `roots/<owner>/<repo>/<ref>/<commit>-<job>` | `push` | one store path per line |
+| `locks/push/<run id>` | `push` | empty; exists while that push runs |
+| `locks/sweep` | `sweep` | empty; exists while a sweep runs |
+
+A roots file's time is its object's creation time. Nothing else in the bucket is state: a sweep
+reads only what this table lists.
+
+## 5. Push
+
+Inputs: the store paths to push, the bucket's URL and credentials, the signing key.
+
+1. If `locks/sweep` exists, wait for it to go, up to a limit, then fail.
+2. Create `locks/push/<run id>`.
+3. Write the roots file. It is written before the copy, so a sweep that starts later already
+   sees these roots.
+4. `nix copy --to 's3://…?secret-key=…'` the closures.
+5. Delete `locks/push/<run id>`, on failure too.
+
+A push whose job is killed leaves its lock. A lock older than the longest allowed job is stale,
+and a sweep ignores and removes it.
+
+## 6. Sweep
+
+1. Create `locks/sweep` only if it does not exist (a conditional write); stop if it does.
+2. Wait until no fresh `locks/push/*` remains, up to a limit; give up and remove the lock if
+   pushes never drain.
+3. Choose the kept roots: for each `<owner>/<repo>/<ref>`, the newest roots file, plus every roots
+   file younger than the retention.
+4. Mark: follow `References` from the kept roots through the narinfos. A reference whose narinfo
+   is missing is reported, never fatal.
+5. Delete, among objects older than the grace period: every narinfo not marked, then every NAR
+   that no remaining narinfo names, then every roots file not kept.
+6. Remove `locks/sweep`.
+
+`--dry-run` does steps 3 to 5 without deleting and prints the paths and bytes it would free. It
+takes no lock.
+
+Defaults: retention 30 days, grace 7 days. Both are arguments.
+
+What can still go wrong, and what covers it:
+
+| Risk | Cover |
+|---|---|
+| A sweep deletes what a concurrent push skipped as present | the two locks |
+| A wrong sweep | the bucket's soft delete keeps deleted objects for the grace period |
+| A client remembers a deleted path (Nix caches a narinfo lookup for up to 30 days) and fails to fetch it | it builds locally with `fallback = true`; retention keeps this to paths nobody has built for a month |
+
+## 7. Tests
+
+- `sweep` against a bucket on local disk (the same code over a filesystem), built by real
+  `nix copy --to file://…` of small closures: an unreachable path goes, a shared dependency of a
+  kept root stays, a young object stays, a shared NAR stays while one narinfo names it.
+- The lock: a sweep that finds a fresh push lock deletes nothing; a stale one is removed.
+- Before the first real sweep: a dry run against the real bucket, its list read by a person.
+
+## 8. Costs
+
+All usage-billed. Unit prices read from the vendors' pages on 2026-12-29; the totals are arithmetic.
+
+| Stored / downloaded a month | Cloudflare R2 | Backblaze B2 | Google Cloud Storage |
+|---|---|---|---|
+| 25 GB / 50 GB | $0.28 | $0.17 | $8.30 |
+| 50 GB / 200 GB | $0.74 | $0.85 | $26.80 |
+| 100 GB / 200 GB | $1.67 | $0.70 | $27.80 |
+
+GCS is mostly its download fee ($0.12 per GB); R2 has none. The sweep runs as a scheduled
+GitHub Actions workflow, free for a public repository.
+
+## 9. To decide
+
+| # | Question | Proposed |
+|---|---|---|
+| 1 | Where the bucket lives | Cloudflare R2: no download fee, and Nix's S3 store is commonly used with it. GCS works the same way at about 20 times the cost at 200 GB of downloads; that Nix works with GCS's S3 interface is not confirmed in Google's documentation. |
+| 2 | The public hostname | a subdomain of a zone the organisation already has; R2 throttles its default hostname |
+| 3 | Where the sweep runs | a weekly workflow in this repository, with a key of its own that may delete; push keys may not |
+| 4 | The language of `sweep` | Go: one static binary, built by the toolchain `toolbox` already provides |
+| 5 | Retention and grace | 30 days and 7 days |
+| 6 | When Cachix is dropped | after two weeks of both, once a fresh runner substitutes a whole dev shell from the new cache |
+
+## 10. Not verified
+
+- A real `nix copy` to R2 or to GCS.
+- The closures of `turnkey`, and of `toolbox`'s dev shells and integration checks.
+- How much of the 18 GB one `flake.lock` bump rebuilds, which sets how fast the bucket grows
+  between sweeps.
