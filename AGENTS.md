@@ -10,10 +10,11 @@ server and no database. Read [`docs/spec.md`](docs/spec.md) first; terms are in
 | Path | Holds |
 |---|---|
 | `cmd/nix-cache/` | the binary's entry point: arguments in, report out |
-| `internal/storage/` | what a cache is stored in: the interface, and a directory |
+| `internal/storage/` | what a cache is stored in: the interface, a directory, and an S3 bucket |
 | `internal/narinfo/` | the narinfo parser |
 | `internal/sweep/` | the sweep |
-| `internal/cachetest/` | caches for tests, built by the real `nix` on `PATH` |
+| `internal/lock/` | the locks between pushes and a sweep |
+| `internal/cachetest/` | caches for tests, built by the real `nix` on `PATH`, and an S3 server in process |
 | `nix/package.nix` | the package |
 | `docs/spec.md` | the specification |
 | `docs/agents/` | how agents use the issue tracker, the triage labels and the domain docs |
@@ -29,8 +30,8 @@ server and no database. Read [`docs/spec.md`](docs/spec.md) first; terms are in
   `just ci-runner` in firefly-engineering/.org.
 - `goToolchainVersion` in `flake.nix` picks one toolbox `go-toolchain` version for both the
   shell and the package.
-- The module has no dependency yet, so `nix/package.nix` has `vendorHash = null`. With the first
-  one, follow the comment there, and update the hash when `go.mod` or `go.sum` change.
+- `vendorHash` in `nix/package.nix` changes with `go.mod` and `go.sum`: `just flake-check` fails
+  on an old one, and prints the new.
 
 ## Conventions
 

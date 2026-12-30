@@ -7,7 +7,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
+
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 // version is set by the package's build.
@@ -17,33 +22,77 @@ const usage = `usage: nix-cache <command>
 
 A Nix binary cache on a plain bucket: see docs/spec.md.
 
-  nix-cache sweep [--dry-run] [--retention 30d] [--grace 7d] <cache>
-                       delete what no kept root reaches from a cache:
-                       a directory, or its file:// URL
+  nix-cache sweep [flags] <cache>
+                       delete what no kept root reaches from a cache
   nix-cache help       print this
   nix-cache version    print the version
 
 sweep:
-  --dry-run            delete nothing, report what a sweep would delete
-  --retention <age>    how long a roots file is kept once its ref has a newer one
-  --grace <age>        the age under which nothing is deleted
+  --dry-run            delete nothing, take no lock, report what a sweep would delete
+  --retention <age>    how long a roots file is kept once its ref has a newer one (30d)
+  --grace <age>        the age under which nothing is deleted (7d)
+  --wait <age>         how long to wait for the running pushes to end (1h)
+  --stale <age>        the age past which the holder of a lock is taken for dead (6h)
+  --break-lock         remove the lock of another sweep, if it is stale
 
 An age is a number of days (30d) or a Go duration (36h).
+
+A cache is a directory, its file:// URL, or a bucket, as Nix names it:
+  s3://<bucket>?endpoint=<host or URL>&region=<region>
+with the credentials in AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and, if any, AWS_SESSION_TOKEN.
 `
 
-func main() {
-	dir, err := os.Getwd()
-	if err != nil {
-		os.Exit(fail(os.Stderr, err, 1))
-	}
-	os.Exit(run(context.Background(), os.Args[1:], dir, time.Now, os.Stdout, os.Stderr))
+// system is what the program takes from the process it runs in.
+type system struct {
+	dir    string // the working directory
+	getenv func(string) string
+	clock  func() time.Time
+	http   s3.HTTPClient
+	// holder tells a person who holds the locks this process takes.
+	holder string
 }
 
-// run is the program given its arguments, its working directory, its clock and its two streams,
-// and returns its exit status.
-func run(ctx context.Context, args []string, dir string, clock func() time.Time, out, errw io.Writer) int {
+func main() {
+	os.Exit(runProcess())
+}
+
+func runProcess() int {
+	dir, err := os.Getwd()
+	if err != nil {
+		return fail(os.Stderr, err, 1)
+	}
+	// A signal cancels the context, and the command returns by its usual way out, which releases
+	// its lock.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	defer stop()
+	// Left alone, a write to a closed standard output or error kills the process there and then.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+	return run(ctx, os.Args[1:], system{
+		dir:    dir,
+		getenv: os.Getenv,
+		clock:  time.Now,
+		http:   awshttp.NewBuildableClient(),
+		holder: holder(os.Getenv, os.Hostname, os.Getpid()),
+	}, os.Stdout, os.Stderr)
+}
+
+// holder names this process: by its run in GitHub Actions, where a host's name says nothing.
+func holder(getenv func(string) string, hostname func() (string, error), pid int) string {
+	if id := getenv("GITHUB_RUN_ID"); id != "" {
+		return fmt.Sprintf("%s/%s/actions/runs/%s", getenv("GITHUB_SERVER_URL"), getenv("GITHUB_REPOSITORY"), id)
+	}
+	host, err := hostname()
+	if err != nil {
+		host = "an unknown host"
+	}
+	return fmt.Sprintf("process %d on %s", pid, host)
+}
+
+// run is the program given its arguments, its surroundings and its two streams, and returns its
+// exit status.
+func run(ctx context.Context, args []string, sys system, out, errw io.Writer) int {
 	if len(args) > 0 && args[0] == "sweep" {
-		return runSweep(ctx, args[1:], dir, clock, out, errw)
+		return runSweep(ctx, args[1:], sys, out, errw)
 	}
 	if len(args) == 1 {
 		switch args[0] {
