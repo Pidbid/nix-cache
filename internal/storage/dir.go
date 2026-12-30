@@ -1,0 +1,90 @@
+package storage
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"slices"
+	"strings"
+)
+
+// Dir is a directory: the cache Nix knows as file://<directory>. It touches nothing outside it,
+// whatever the key.
+type Dir struct {
+	root *os.Root
+}
+
+var _ Storage = (*Dir)(nil)
+
+// OpenDir opens an existing directory. The caller closes it.
+func OpenDir(dir string) (*Dir, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &Dir{root: root}, nil
+}
+
+// Close releases the directory.
+func (d *Dir) Close() error { return d.root.Close() }
+
+// tempPrefix starts the names, at the top of the directory, of the files Write has not finished.
+const tempPrefix = ".tmp-"
+
+// List implements Storage. It fails on anything but files and directories, a symlink for one: to
+// leave it out would hide objects from the caller. A file's creation time is its modification time: the files of a cache
+// are written once.
+func (d *Dir) List(ctx context.Context, prefix string) ([]Object, error) {
+	var objects []Object
+	err := fs.WalkDir(d.root.FS(), ".", func(key string, entry fs.DirEntry, err error) error {
+		if err := errors.Join(err, ctx.Err()); err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("%s is neither a file nor a directory", key)
+		}
+		if strings.HasPrefix(key, tempPrefix) || !strings.HasPrefix(key, prefix) {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		objects = append(objects, Object{Key: key, Size: info.Size(), Created: info.ModTime()})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	// The walk sorts names within a directory, which is not the order of whole keys.
+	slices.SortFunc(objects, func(a, b Object) int { return strings.Compare(a.Key, b.Key) })
+	return objects, nil
+}
+
+// Read implements Storage.
+func (d *Dir) Read(_ context.Context, key string) ([]byte, error) { return d.root.ReadFile(key) }
+
+// Write implements Storage.
+func (d *Dir) Write(_ context.Context, key string, data []byte) error {
+	if err := d.root.MkdirAll(path.Dir(key), 0o755); err != nil {
+		return err
+	}
+	temp := tempPrefix + rand.Text()
+	if err := d.root.WriteFile(temp, data, 0o644); err != nil {
+		return errors.Join(err, d.root.RemoveAll(temp))
+	}
+	if err := d.root.Rename(temp, key); err != nil {
+		return errors.Join(err, d.root.Remove(temp))
+	}
+	return nil
+}
+
+// Delete implements Storage.
+func (d *Dir) Delete(_ context.Context, key string) error { return d.root.Remove(key) }
