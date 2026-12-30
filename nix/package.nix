@@ -11,14 +11,16 @@
     root = ../.;
     fileset = lib.fileset.unions [
       ../go.mod
+      ../go.sum
       ../cmd
       ../internal
     ];
   };
 
-  # The module has no dependency yet. With the first one: add ../go.sum to the fileset, set
-  # `proxyVendor = true` and a hash here, and update it whenever go.mod or go.sum change.
-  vendorHash = null;
+  # Update it when go.mod or go.sum change. proxyVendor hashes the module download, which unlike a
+  # vendor directory does not depend on the packages the build imports.
+  proxyVendor = true;
+  vendorHash = "sha256-XJ6N48tDJfdNYYEChhjZhM3kQRSwarlLGr2VAn3lJCQ=";
   subPackages = [ "cmd/nix-cache" ];
   # CI's `just check` runs the tests, with -race; testing again here only slows the build.
   doCheck = false;

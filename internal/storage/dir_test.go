@@ -1,11 +1,11 @@
 package storage_test
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
@@ -27,62 +27,38 @@ func openDir(t *testing.T) (*storage.Dir, string) {
 	return dir, root
 }
 
-func TestDirListsWhatItWrote(t *testing.T) {
+func TestDirCreationTimeIsTheFiles(t *testing.T) {
 	t.Parallel()
 	dir, root := openDir(t)
-	for key, data := range map[string]string{"nar/b.nar": "bb", "nar/a.nar": "a", "narrow": "", "x.narinfo": "xxx"} {
-		if err := dir.Write(t.Context(), key, []byte(data)); err != nil {
-			t.Fatal(err)
-		}
+	if err := dir.Write(t.Context(), "nar/a.nar", nil); err != nil {
+		t.Fatal(err)
 	}
 	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	if err := os.Chtimes(filepath.Join(root, "nar", "a.nar"), created, created); err != nil {
 		t.Fatal(err)
 	}
-
-	for _, tc := range []struct {
-		prefix string
-		want   []string
-	}{
-		{"", []string{"nar/a.nar", "nar/b.nar", "narrow", "x.narinfo"}},
-		{"nar/", []string{"nar/a.nar", "nar/b.nar"}},
-		{"nar", []string{"nar/a.nar", "nar/b.nar", "narrow"}}, // a prefix of the key, not a directory
-		{"roots/", nil},
-	} {
-		objects, err := dir.List(t.Context(), tc.prefix)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var keys []string
-		for _, o := range objects {
-			keys = append(keys, o.Key)
-			if o.Key == "nar/a.nar" && (o.Size != 1 || !o.Created.Equal(created)) {
-				t.Errorf("nar/a.nar = %+v, want size 1, created %v", o, created)
-			}
-		}
-		if !slices.Equal(keys, tc.want) {
-			t.Errorf("List(%q) = %q, want %q", tc.prefix, keys, tc.want)
-		}
+	if objects, err := dir.List(t.Context(), ""); err != nil || len(objects) != 1 || !objects[0].Created.Equal(created) {
+		t.Errorf("List = %+v, %v, want one object created %v", objects, err, created)
 	}
 }
 
-func TestDirReadsWritesAndDeletes(t *testing.T) {
+func TestDirHeedsItsContext(t *testing.T) {
 	t.Parallel()
 	dir, _ := openDir(t)
-	const key = "roots/o/r/main/c-job"
-	for _, data := range []string{"one", "two"} {
-		if err := dir.Write(t.Context(), key, []byte(data)); err != nil {
-			t.Fatal(err)
-		}
-		if got, err := dir.Read(t.Context(), key); err != nil || string(got) != data {
-			t.Errorf("Read = %q, %v, want %q", got, err, data)
-		}
-	}
-	if err := dir.Delete(t.Context(), key); err != nil {
+	if err := dir.Write(t.Context(), "a", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dir.Read(t.Context(), key); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("Read of a deleted object: %v, want fs.ErrNotExist", err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, read := dir.Read(ctx, "a")
+	_, list := dir.List(ctx, "")
+	for name, err := range map[string]error{
+		"Read": read, "List": list, "Write": dir.Write(ctx, "a", nil),
+		"Create": dir.Create(ctx, "b", nil), "Delete": dir.Delete(ctx, "a"),
+	} {
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("%s = %v, want context.Canceled", name, err)
+		}
 	}
 }
 

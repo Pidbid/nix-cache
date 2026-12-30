@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"maps"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,7 +13,29 @@ import (
 	"github.com/firefly-engineering/nix-cache/internal/cachetest"
 )
 
-func clock() time.Time { return cachetest.Now }
+// TestMain makes the test's binary nix-cache itself when a test runs it with asProgram set, to
+// have a process to send signals to.
+func TestMain(m *testing.M) {
+	if os.Getenv(asProgram) != "" {
+		os.Exit(runProcess())
+	}
+	os.Exit(m.Run())
+}
+
+const asProgram = "NIX_CACHE_TEST_AS_PROGRAM"
+
+// testSystem is the surroundings of a command run in the test, from a working directory.
+func testSystem(dir string) system {
+	return system{
+		dir: dir,
+		getenv: func(name string) string {
+			return map[string]string{"AWS_ACCESS_KEY_ID": "id", "AWS_SECRET_ACCESS_KEY": "secret"}[name]
+		},
+		clock:  func() time.Time { return cachetest.Now },
+		http:   http.DefaultClient,
+		holder: "the test",
+	}
+}
 
 func TestRun(t *testing.T) {
 	t.Parallel()
@@ -29,7 +53,7 @@ func TestRun(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var out, errw bytes.Buffer
-			if got := run(t.Context(), tc.args, t.TempDir(), clock, &out, &errw); got != tc.status {
+			if got := run(t.Context(), tc.args, testSystem(t.TempDir()), &out, &errw); got != tc.status {
 				t.Errorf("status = %d, want %d", got, tc.status)
 			}
 			if out.String() != tc.out {
@@ -46,7 +70,7 @@ func TestRun(t *testing.T) {
 func sweepCache(t *testing.T, c *cachetest.Cache, args ...string) (status int, out, errw string) {
 	t.Helper()
 	var o, e bytes.Buffer
-	status = run(t.Context(), append([]string{"sweep"}, args...), filepath.Dir(c.Dir), clock, &o, &e)
+	status = run(t.Context(), append([]string{"sweep"}, args...), testSystem(filepath.Dir(c.Dir)), &o, &e)
 	return status, o.String(), e.String()
 }
 
@@ -134,9 +158,13 @@ func TestSweepRefuses(t *testing.T) {
 		{"two caches", []string{"a", "b"}, 2, "one cache"},
 		{"a flag after the cache", []string{"a", "--dry-run"}, 2, "one cache"},
 		{"an unknown flag", []string{"--force", "a"}, 2, "force"},
-		{"a storage it has no adapter for", []string{"s3://bucket"}, 2, "s3://bucket"},
+		{"a storage it has no adapter for", []string{"gs://bucket"}, 2, "gs://bucket"},
 		{"a file URL with a host", []string{"file://host/cache"}, 2, "file://host/cache"},
 		{"a file URL with parameters", []string{"file:///cache?compression=none"}, 2, "compression"},
+		{"a bucket with no name", []string{"s3://?region=auto"}, 2, "s3://<bucket>"},
+		{"a path in a bucket", []string{"s3://bucket/dir"}, 2, "s3://<bucket>"},
+		{"a bucket's unknown parameter", []string{"s3://bucket?compression=zstd"}, 2, "compression"},
+		{"an endpoint that is not HTTP", []string{"s3://bucket?endpoint=ftp://host"}, 2, "ftp://host"},
 		{"a negative age", []string{"--grace=-1d", "a"}, 2, "grace"},
 		{"an age that overflows", []string{"--retention=999999d", "a"}, 2, "retention"},
 		{"an age with no unit", []string{"--retention=30", "a"}, 2, "retention"},
@@ -146,7 +174,7 @@ func TestSweepRefuses(t *testing.T) {
 			t.Parallel()
 			var out, errw bytes.Buffer
 			args := append([]string{"sweep"}, tc.args...)
-			if got := run(t.Context(), args, t.TempDir(), clock, &out, &errw); got != tc.status {
+			if got := run(t.Context(), args, testSystem(t.TempDir()), &out, &errw); got != tc.status {
 				t.Errorf("status = %d, want %d", got, tc.status)
 			}
 			if out.Len() != 0 || !strings.Contains(errw.String(), tc.err) {

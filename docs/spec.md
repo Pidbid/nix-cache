@@ -52,8 +52,11 @@ Out, for now:
 | `nix-cache-info` | once, by hand | `StoreDir`, `WantMassQuery: 1`, `Priority` |
 | `<hash>.narinfo`, `nar/…` | `nix copy` | the cache |
 | `roots/<owner>/<repo>/<ref>/<commit>-<job>` | `push` | one store path per line |
-| `locks/push/<run id>` | `push` | empty; exists while that push runs |
-| `locks/sweep` | `sweep` | empty; exists while a sweep runs |
+| `locks/push/<run id>` | `push` | who holds it; exists while that push runs |
+| `locks/sweep` | `sweep` | who holds it; exists while a sweep runs |
+
+A lock's first line says who holds it, for a person to read. Its second is random, and tells the
+lock from any other: a holder removes only its own.
 
 A roots file's time is its object's creation time. Nothing else in the bucket is state: a sweep
 reads only what this table lists.
@@ -63,27 +66,32 @@ reads only what this table lists.
 Inputs: the store paths to push, the bucket's URL and credentials, the signing key.
 
 1. If `locks/sweep` exists, wait for it to go, up to a limit, then fail.
-2. Create `locks/push/<run id>`.
+2. Create `locks/push/<run id>`, then look for `locks/sweep` again: a sweep that began since step 1
+   may not have seen this push. If there is one, delete the lock and go back to step 1. The id is of
+   one run of one job, so no two pushes share a lock.
 3. Write the roots file. It is written before the copy, so a sweep that starts later already
    sees these roots.
 4. `nix copy --to 's3://…?secret-key=…'` the closures.
 5. Delete `locks/push/<run id>`, on failure too.
 
-A push whose job is killed leaves its lock. A lock older than the longest allowed job is stale,
-and a sweep ignores and removes it.
+A push whose job is killed leaves its lock. A lock older than the longest allowed job (`--stale`,
+6 hours) is stale, and a sweep ignores and removes it.
 
 ## 6. Sweep
 
-1. Create `locks/sweep` only if it does not exist (a conditional write); stop if it does.
-2. Wait until no fresh `locks/push/*` remains, up to a limit; give up and remove the lock if
-   pushes never drain.
+1. Create `locks/sweep` only if it does not exist (a conditional write); stop if it does, and say
+   who holds it. One that is stale is removed only with `--break-lock`, by a person who knows that
+   its holder is dead, for one sweep at a time: two that break the same lock at the same moment can
+   both run.
+2. Wait until no fresh `locks/push/*` remains, up to a limit (`--wait`, 1 hour); give up and remove
+   the lock if pushes never drain.
 3. Choose the kept roots: for each `<owner>/<repo>/<ref>`, the newest roots file, plus every roots
    file younger than the retention.
 4. Mark: follow `References` from the kept roots through the narinfos. A reference whose narinfo
    is missing is reported, never fatal.
 5. Delete, among objects older than the grace period: every narinfo not marked, then every NAR
    that no remaining narinfo names, then every roots file not kept.
-6. Remove `locks/sweep`.
+6. Remove `locks/sweep`: on a failure and on a signal too, whatever the step.
 
 `--dry-run` does steps 3 to 5 without deleting and prints the paths and bytes it would free. It
 takes no lock.

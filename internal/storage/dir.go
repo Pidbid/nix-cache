@@ -32,7 +32,7 @@ func OpenDir(dir string) (*Dir, error) {
 // Close releases the directory.
 func (d *Dir) Close() error { return d.root.Close() }
 
-// tempPrefix starts the names, at the top of the directory, of the files Write has not finished.
+// tempPrefix starts the names, at the top of the directory, of the files not yet written whole.
 const tempPrefix = ".tmp-"
 
 // List implements Storage. It fails on anything but files and directories, a symlink for one: to
@@ -54,6 +54,9 @@ func (d *Dir) List(ctx context.Context, prefix string) ([]Object, error) {
 			return nil
 		}
 		info, err := entry.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // deleted since the walk saw it: another command's lock, for one
+		}
 		if err != nil {
 			return err
 		}
@@ -69,10 +72,34 @@ func (d *Dir) List(ctx context.Context, prefix string) ([]Object, error) {
 }
 
 // Read implements Storage.
-func (d *Dir) Read(_ context.Context, key string) ([]byte, error) { return d.root.ReadFile(key) }
+func (d *Dir) Read(ctx context.Context, key string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return d.root.ReadFile(key)
+}
 
 // Write implements Storage.
-func (d *Dir) Write(_ context.Context, key string, data []byte) error {
+func (d *Dir) Write(ctx context.Context, key string, data []byte) error {
+	return d.writeThen(ctx, key, data, d.root.Rename)
+}
+
+// Create implements Storage.
+func (d *Dir) Create(ctx context.Context, key string, data []byte) error {
+	// Unlike a rename, a link never replaces a file.
+	return d.writeThen(ctx, key, data, func(temp, key string) error {
+		if err := d.root.Link(temp, key); err != nil {
+			return err
+		}
+		return d.root.Remove(temp)
+	})
+}
+
+// writeThen writes data to a temporary file and has move give it its key.
+func (d *Dir) writeThen(ctx context.Context, key string, data []byte, move func(temp, key string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := d.root.MkdirAll(path.Dir(key), 0o755); err != nil {
 		return err
 	}
@@ -80,11 +107,19 @@ func (d *Dir) Write(_ context.Context, key string, data []byte) error {
 	if err := d.root.WriteFile(temp, data, 0o644); err != nil {
 		return errors.Join(err, d.root.RemoveAll(temp))
 	}
-	if err := d.root.Rename(temp, key); err != nil {
-		return errors.Join(err, d.root.Remove(temp))
+	if err := move(temp, key); err != nil {
+		return errors.Join(err, d.root.RemoveAll(temp))
 	}
 	return nil
 }
 
 // Delete implements Storage.
-func (d *Dir) Delete(_ context.Context, key string) error { return d.root.Remove(key) }
+func (d *Dir) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := d.root.Remove(key); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}

@@ -21,6 +21,10 @@ type Storage interface {
 	Read(ctx context.Context, key string) ([]byte, error)
 	// Write creates an object or replaces it. A reader sees all of the content or none.
 	Write(ctx context.Context, key string, data []byte) error
-	// Delete removes an object.
+	// Create writes an object only if there is none under the key; otherwise it leaves that one alone
+	// and returns an error that is fs.ErrExist. Of several concurrent calls for a key, one succeeds.
+	// After any error the object may still be the caller's: a write whose answer was lost took effect.
+	Create(ctx context.Context, key string, data []byte) error
+	// Delete removes an object. There being none is not an error.
 	Delete(ctx context.Context, key string) error
 }

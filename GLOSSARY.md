@@ -20,3 +20,7 @@ file younger than the retention.
 **Grace period**: the age under which a sweep deletes no object, whatever reaches it.
 
 **Lock**: an object in the cache that makes pushes and a sweep exclude each other.
+
+**Holder**: the push or the sweep that took a lock. The lock names it.
+
+**Stale lock**: a lock older than the longest a job may run, whose holder is taken for dead.

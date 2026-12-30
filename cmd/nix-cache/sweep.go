@@ -7,13 +7,11 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/firefly-engineering/nix-cache/internal/storage"
+	"github.com/firefly-engineering/nix-cache/internal/lock"
 	"github.com/firefly-engineering/nix-cache/internal/sweep"
 )
 
@@ -21,13 +19,24 @@ const day = 24 * time.Hour
 
 // runSweep is `nix-cache sweep`. The report goes to out, the same from a dry run as from a real
 // one, and all else to errw.
-func runSweep(ctx context.Context, args []string, dir string, clock func() time.Time, out, errw io.Writer) int {
+func runSweep(ctx context.Context, args []string, sys system, out, errw io.Writer) int {
 	opts := sweep.Options{Retention: 30 * day, Grace: 7 * day}
+	locks := lock.Locks{
+		Clock:  sys.clock,
+		Holder: sys.holder,
+		Stale:  6 * time.Hour, // the longest job GitHub Actions allows on its own runners
+		Wait:   time.Hour,
+		Note:   func(text string) { say(errw, "nix-cache: "+text+"\n", 0) },
+	}
+	var breakLock bool
 	flags := flag.NewFlagSet("sweep", flag.ContinueOnError)
 	flags.SetOutput(io.Discard) // fail says it
 	flags.BoolVar(&opts.DryRun, "dry-run", false, "")
 	flags.Func("retention", "", ageInto(&opts.Retention))
 	flags.Func("grace", "", ageInto(&opts.Grace))
+	flags.Func("wait", "", ageInto(&locks.Wait))
+	flags.Func("stale", "", ageInto(&locks.Stale))
+	flags.BoolVar(&breakLock, "break-lock", false, "")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return say(out, usage, 0)
 	} else if err != nil {
@@ -36,29 +45,48 @@ func runSweep(ctx context.Context, args []string, dir string, clock func() time.
 	if flags.NArg() != 1 {
 		return fail(errw, errors.New("sweep takes one cache, after the flags"), 2)
 	}
-	cacheDir, err := resolveCacheDir(flags.Arg(0), dir)
+	where, err := parseCache(flags.Arg(0), sys)
 	if err != nil {
 		return fail(errw, err, 2)
 	}
-
-	cache, err := storage.OpenDir(cacheDir)
+	cache, closeCache, err := where.open()
 	if err != nil {
 		return fail(errw, err, 1)
 	}
-	defer cache.Close() //nolint:errcheck // nothing is written through the handle itself
+	defer closeCache()
 
-	if opts.DryRun && say(errw, "dry run: nothing is deleted\n", 0) != 0 {
-		return 1
-	}
-	report, err := sweep.Sweep(ctx, cache, clock, opts)
-	if err != nil {
-		// What a sweep deleted before it failed is worth knowing; one that failed earlier did nothing.
-		if len(report.Deleted) > 0 {
-			say(out, render(report), 0)
+	var report sweep.Report
+	if opts.DryRun {
+		if say(errw, "dry run: nothing is deleted\n", 0) != 0 {
+			return 1
 		}
-		return fail(errw, err, 1)
+		report, err = sweep.Sweep(ctx, cache, sys.clock, opts)
+	} else {
+		locks.Storage = cache
+		report, err = lockedSweep(ctx, locks, breakLock, opts)
 	}
-	return say(out, render(report), 0)
+	// The lock is released by now: whoever reads the report may be slow, or never read it.
+	if err == nil {
+		return say(out, render(report), 0)
+	}
+	// What a sweep deleted before it failed is worth knowing; one that failed earlier did nothing.
+	if len(report.Deleted) > 0 {
+		say(out, render(report), 0)
+	}
+	return fail(errw, err, 1)
+}
+
+// lockedSweep sweeps under the lock of a sweep, which it releases whatever happens.
+func lockedSweep(ctx context.Context, locks lock.Locks, breakLock bool, opts sweep.Options) (report sweep.Report, err error) {
+	held, err := locks.Sweep(ctx, breakLock)
+	if err != nil {
+		if other, ok := errors.AsType[*lock.HeldError](err); ok && other.Stale {
+			err = fmt.Errorf("%w; if its holder is dead, --break-lock removes it", err)
+		}
+		return report, fmt.Errorf("nothing was swept: %w", err)
+	}
+	defer func() { err = errors.Join(err, held.Release(ctx)) }()
+	return sweep.Sweep(ctx, locks.Storage, locks.Clock, opts)
 }
 
 // render lays a report out: a line per object and per missing reference, then the totals.
@@ -79,24 +107,6 @@ func render(r sweep.Report) string {
 	fmt.Fprintf(&b, "objects deleted: %d, %d bytes\n", len(r.Deleted), r.Bytes())
 	fmt.Fprintf(&b, "missing references: %d\n", len(r.Missing))
 	return b.String()
-}
-
-// resolveCacheDir returns the directory a cache argument names, relative to dir.
-func resolveCacheDir(arg, dir string) (string, error) {
-	if strings.Contains(arg, "://") {
-		u, err := url.Parse(arg)
-		if err != nil {
-			return "", err
-		}
-		if u.Scheme != "file" || u.Host != "" || u.Path == "" || u.RawQuery != "" || u.Fragment != "" {
-			return "", fmt.Errorf("not a directory or a file:///<directory> URL: %s", arg)
-		}
-		return u.Path, nil
-	}
-	if filepath.IsAbs(arg) {
-		return arg, nil
-	}
-	return filepath.Join(dir, arg), nil
 }
 
 // ageInto returns a flag's parser that sets age.

@@ -1,6 +1,6 @@
 // Package cachetest builds small caches with the real Nix, for tests: `nix copy --to file://…` of
 // paths added to a store of the test's own. It builds nothing, needs no daemon and reaches no
-// network.
+// network. NewBucket is for tests of a bucket instead: an S3 server in the test's process.
 package cachetest
 
 import (
