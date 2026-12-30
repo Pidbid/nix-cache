@@ -1,0 +1,40 @@
+name: Sweep
+
+on:
+  schedule:
+    - cron: '17 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Do not delete objects, even when SWEEP_DELETES is true'
+        required: true
+        default: true
+        type: boolean
+
+concurrency:
+  group: sweep
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@v22
+      - name: Sweep the cache
+        env:
+          CACHE_URL: ${{ secrets.NIX_CACHE_SWEEP_URL }}
+          SWEEP_DELETES: ${{ vars.SWEEP_DELETES }}
+          MANUAL_DRY_RUN: ${{ inputs.dry_run || 'true' }}
+        run: |
+          set -euo pipefail
+          test -n "$CACHE_URL"
+          args=("$CACHE_URL")
+          if [[ "$SWEEP_DELETES" != true || "$MANUAL_DRY_RUN" == true ]]; then
+            args=(--dry-run "${args[@]}")
+          fi
+          nix run .#nix-cache -- sweep "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
